@@ -1,0 +1,149 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/elastic/workflows/refs/heads/main/schema/workflow-template.schema.json
+# =============================================================================
+# Workflow Template: 🔒 Ransomware Auto-Response
+# =============================================================================
+# ランサムウェア検知ルールがアラートを上げた瞬間に自動で:
+#   ① AIで相関・トリアージ  ② ケース起票  ③ アラート添付
+#   ④ critical なら感染ホストを隔離  ⑤ Slackでチームに通知
+# を実行するテンプレート。examples/ の ad-automated-triaging.yaml を具体化。
+# =============================================================================
+
+# --- template-metadata: これが付くと Kibana に「インストール可能テンプレート」として並ぶ ---
+template-metadata:
+  slug: ransomware-auto-response
+  version: "1.0.0"
+  availability: ">=9.4.0"                # 対応 Kibana バージョン (Workflows GA)
+  name: "🔒 Ransomware Auto-Response"
+  description: "ランサムウェア系アラートを起点に、AI相関・ケース作成・ホスト隔離・Slack通知まで自動実行する。"
+  solutions: [security]
+  categories: [response, investigation]   # categories.yaml の棚に対応
+  install:
+    form:                                 # ★ インストール時にユーザーが埋める入力欄
+      - name: ai-connector
+        label: "AI コネクター"
+        inputType: connector
+        connectorType: .inference          # Sonnet / GPT などの LLM
+        required: true
+        help: "相関・トリアージに使う LLM コネクターを選択。"
+      - name: slack-webhook
+        label: "Slack Webhook URL"
+        inputType: text
+        required: true
+        help: "通知を送る Slack Incoming Webhook の URL。"
+      - name: min-severity
+        label: "隔離を発動する最小 severity"
+        inputType: text
+        required: false
+        help: "この severity 以上で自動隔離（例: critical）。既定は critical。"
+
+# ---------------------------------------------------------------------------
+# ここから下は examples/ と同じ「普通のワークフロー」。
+# {{ install.form.* }} の値が consts に差し込まれる。
+# ---------------------------------------------------------------------------
+version: "1"
+name: "🔒 Ransomware Auto-Response"
+description: "ランサムウェア系アラートを起点に自動対応する。"
+enabled: true
+
+consts:
+  ai_connector: "{{ install.form.ai-connector }}"
+  slack_webhook: "{{ install.form.slack-webhook }}"
+  min_severity: "{{ install.form.min-severity | default: 'critical' }}"
+  alerts_index: ".alerts-security.alerts-default"
+
+# --- trigger: 検知ルールが発火したら自動起動。アラート全文が event で渡ってくる ---
+triggers:
+  - type: alert
+    enabled: true
+
+steps:
+
+  # === STEP 1: このアラート群を1つ1つ処理する ===
+  - name: for_each_alert
+    type: foreach
+    foreach: event.alerts
+    steps:
+
+      # === STEP 2: AI に相関・トリアージさせる ===
+      # threat-hunt で手作業した「点を線にする」相関を AI に代行させる。
+      - name: triage_ai
+        type: kibana.request
+        with:
+          method: POST
+          path: /api/security_ai_assistant/chat/complete
+          headers: { kbn-xsrf: "true" }
+          timeout: 10m
+          body:
+            isStream: false
+            persist: false
+            connectorId: "{{ consts.ai_connector }}"
+            messages:
+              - role: user
+                content: >-
+                  <instructions>
+                  あなたは SOC アナリスト。以下のランサムウェア関連アラートを分析し、
+                  (1) 攻撃チェーンの相関ストーリー、(2) 影響を受けたホスト/アカウント、
+                  (3) 真陽性の信頼度スコア、(4) 推奨する封じ込め手順 を簡潔に日本語で出力せよ。
+                  logs-* を対象に、追加調査用の ES|QL クエリも1本添えること。
+                  </instructions>
+                  <alert>{{ foreach.item | json: 2 }}</alert>
+
+      # === STEP 3: インシデントとしてケースを起票 ===
+      - name: create_case
+        type: cases.createCase
+        with:
+          owner: securitySolution
+          title: "[Ransomware] {{ foreach.item.kibana.alert.rule.name }} on {{ foreach.item.host.name }}"
+          description: |
+            ## 自動トリアージ結果（AI）
+            {{ steps.triage_ai.output.data.data }}
+
+            ## アラート情報
+            - **ホスト:** {{ foreach.item.host.name }}
+            - **ルール:** {{ foreach.item.kibana.alert.rule.name }}
+            - **重大度:** {{ foreach.item.kibana.alert.severity }}
+            - **リスクスコア:** {{ foreach.item.kibana.alert.risk_score }}
+          tags: ["ransomware", "auto-response"]
+          severity: "{{ foreach.item.kibana.alert.severity }}"
+          settings: { syncAlerts: true }
+
+      # === STEP 4: このアラートをケースに添付 ===
+      - name: add_alert_to_case
+        type: cases.addAlerts
+        with:
+          case_id: "{{ steps.create_case.output.case.id }}"
+          alerts:
+            - alertId: "{{ foreach.item._id }}"
+              index: "{{ consts.alerts_index }}"
+              rule:
+                id: "{{ foreach.item.kibana.alert.rule.uuid }}"
+                name: "{{ foreach.item.kibana.alert.rule.name }}"
+
+      # === STEP 5: critical のときだけ感染ホストを隔離 ===
+      - name: isolate_if_critical
+        type: if
+        condition: "{{ foreach.item.kibana.alert.severity }} == {{ consts.min_severity }}"
+        steps:
+          - name: isolate_host
+            type: kibana.request
+            with:
+              method: POST
+              path: /api/endpoint/action/isolate
+              headers: { kbn-xsrf: "true" }
+              body:
+                endpoint_ids: ["{{ foreach.item.agent.id }}"]
+                comment: "Ransomware Auto-Response により隔離。ケース {{ steps.create_case.output.case.id }} で調査中。"
+                case_ids: ["{{ steps.create_case.output.case.id }}"]
+
+      # === STEP 6: Slack にサマリを通知 ===
+      - name: notify_slack
+        type: http
+        with:
+          url: "{{ consts.slack_webhook }}"
+          method: POST
+          headers: { content-type: application/json }
+          timeout: 30s
+          body: |
+            {
+              "text": "🚨 *Ransomware detected* on `{{ foreach.item.host.name }}`\nRule: {{ foreach.item.kibana.alert.rule.name }}\nSeverity: {{ foreach.item.kibana.alert.severity }}\nCase: {{ steps.create_case.output.case.id }}"
+            }
